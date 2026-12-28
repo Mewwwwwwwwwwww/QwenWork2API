@@ -16,7 +16,7 @@ import (
 	"qwenwork2api/internal/protocol"
 )
 
-const Version = "1.1.1"
+const Version = "1.2.0"
 
 // PanelAuthConfig 保存控制台登录密码哈希（与 API Key 完全分离）。
 type PanelAuthConfig struct {
@@ -56,13 +56,15 @@ type RetryConfig struct {
 	ModelSyncIntervalMin int `json:"model_sync_interval_min"`
 }
 
-// RoutingConfig 保存双区前缀暴露策略、模型禁用名单与自定义别名映射。
+// RoutingConfig 保存双区前缀暴露策略、账号选择策略、模型禁用名单与自定义别名映射。
 type RoutingConfig struct {
-	PrefixMode     string              `json:"prefix_mode"` // both | bare | prefixed
-	DisabledModels []string            `json:"disabled_models"`
-	Aliases        map[string][]string `json:"aliases"`
-	ModelEfforts   map[string]string   `json:"model_efforts,omitempty"` // key 支持 "intl/qwen3.8-max" / "cn/..." 或裸模型名，value 为 none/minimal/low/medium/high/xhigh/max，留空表示跟随上游默认
-	ModelVision    map[string]bool     `json:"model_vision,omitempty"`  // key 支持 "<site>/<key>" 或裸模型名，用于手动覆盖模型的识图标记
+	PrefixMode       string              `json:"prefix_mode"`                 // both | bare | prefixed
+	AccountSelection string              `json:"account_selection,omitempty"` // rr | ordered
+	AccountPriority  []string            `json:"account_priority,omitempty"`  // ordered 模式下的优先账号 ID 列表
+	DisabledModels   []string            `json:"disabled_models"`
+	Aliases          map[string][]string `json:"aliases"`
+	ModelEfforts     map[string]string   `json:"model_efforts,omitempty"` // key 支持 "intl/qwen3.8-max" / "cn/..." 或裸模型名，value 为 none/minimal/low/medium/high/xhigh/max，留空表示跟随上游默认
+	ModelVision      map[string]bool     `json:"model_vision,omitempty"`  // key 支持 "<site>/<key>" 或裸模型名，用于手动覆盖模型的识图标记
 }
 
 // Config 是 QwenWork2API 完整运行配置。
@@ -97,11 +99,13 @@ func Default() Config {
 			ModelSyncIntervalMin: 15,
 		},
 		Routing: RoutingConfig{
-			PrefixMode:     "both",
-			DisabledModels: []string{},
-			Aliases:        map[string][]string{},
-			ModelEfforts:   map[string]string{},
-			ModelVision:    map[string]bool{},
+			PrefixMode:       "both",
+			AccountSelection: "rr",
+			AccountPriority:  []string{},
+			DisabledModels:   []string{},
+			Aliases:          map[string][]string{},
+			ModelEfforts:     map[string]string{},
+			ModelVision:      map[string]bool{},
 		},
 	}
 }
@@ -151,6 +155,26 @@ func (c *Config) Normalize() {
 	default:
 		c.Routing.PrefixMode = "both"
 	}
+	switch strings.ToLower(strings.TrimSpace(c.Routing.AccountSelection)) {
+	case "ordered":
+		c.Routing.AccountSelection = "ordered"
+	default:
+		c.Routing.AccountSelection = "rr"
+	}
+	cleanedPrio := make([]string, 0, len(c.Routing.AccountPriority))
+	seenPrio := make(map[string]struct{}, len(c.Routing.AccountPriority))
+	for _, raw := range c.Routing.AccountPriority {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, dup := seenPrio[id]; dup {
+			continue
+		}
+		seenPrio[id] = struct{}{}
+		cleanedPrio = append(cleanedPrio, id)
+	}
+	c.Routing.AccountPriority = cleanedPrio
 	if c.Routing.DisabledModels == nil {
 		c.Routing.DisabledModels = []string{}
 	}
@@ -284,6 +308,7 @@ func GenerateAPIKey() string {
 func (c Config) Clone() Config {
 	cp := c
 	cp.APIKeys = append([]APIKeyItem(nil), c.APIKeys...)
+	cp.Routing.AccountPriority = append([]string(nil), c.Routing.AccountPriority...)
 	cp.Routing.DisabledModels = append([]string(nil), c.Routing.DisabledModels...)
 	cp.Routing.Aliases = make(map[string][]string, len(c.Routing.Aliases))
 	for k, v := range c.Routing.Aliases {

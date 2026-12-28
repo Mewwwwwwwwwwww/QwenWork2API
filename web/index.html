@@ -1003,6 +1003,11 @@ html.is-android-webview .mobile-bottom-nav{
   padding:4px 2px calc(6px + env(safe-area-inset-bottom));
 }
 html.is-android-webview #toast{bottom:calc(76px + env(safe-area-inset-bottom));max-width:calc(100vw - 24px)}
+.android-only-tip{display:none;margin-bottom:14px}
+html.is-android-webview .android-only-tip{display:block}
+html.is-android-webview .desktop-only-bridge{display:none !important}
+.mh-prog-bar{height:8px;background:rgba(24,63,50,.12);border-radius:999px;overflow:hidden;margin:8px 0}
+.mh-prog-fill{height:100%;width:0;background:linear-gradient(90deg,var(--green),var(--gold));transition:width .25s ease}
 
 /* 无障碍：减弱动态效果自动退化 */
 @media(prefers-reduced-motion:reduce){
@@ -1062,7 +1067,7 @@ html.is-android-webview #toast{bottom:calc(76px + env(safe-area-inset-bottom));m
       <span class="nav-indicator" id="navIndicator" aria-hidden="true"></span>
     </nav>
     <div class="nav-right">
-      <span class="nav-meta" id="verTag">v1.1.1</span>
+      <span class="nav-meta" id="verTag">v1.2.0</span>
       <button type="button" class="update-pill" id="updateHeaderBadge" onclick="openUpdateModal()" style="display:none">
         <span class="update-dot" aria-hidden="true"></span>
         <span id="updateHeaderText">发现新版</span>
@@ -1370,8 +1375,8 @@ html.is-android-webview #toast{bottom:calc(76px + env(safe-area-inset-bottom));m
 
     <div class="card">
       <div class="card-head">
-        <h3 class="card-title">双区前缀策略与自定义别名</h3>
-        <span class="card-sub">支持 <code>cn/</code>、<code>intl/</code>、<code>qwenwork/</code>、<code>qwenwork-intl/</code> 前缀路由</span>
+        <h3 class="card-title">双区前缀策略、账号调度与自定义别名</h3>
+        <span class="card-sub">支持 <code>cn/</code>、<code>intl/</code>、<code>qwenwork/</code>、<code>qwenwork-intl/</code> 前缀路由与单号顺序用尽调度</span>
       </div>
       <div class="form-grid" style="margin-bottom:12px">
         <div class="field" style="margin-bottom:0">
@@ -1382,6 +1387,17 @@ html.is-android-webview #toast{bottom:calc(76px + env(safe-area-inset-bottom));m
             <option value="prefixed">仅暴露渠道前缀名（cn/、intl/）</option>
           </select>
         </div>
+        <div class="field" style="margin-bottom:0">
+          <label>多账号调度策略</label>
+          <select class="select" id="routingAccountSelection" onchange="toggleAccountPriorityField()">
+            <option value="rr">轮询均衡（默认）</option>
+            <option value="ordered">顺序优先（单号用尽后再切下一个）</option>
+          </select>
+        </div>
+      </div>
+      <div class="field" id="routingAccountPriorityWrap" style="display:none">
+        <label>优先账号 ID 顺序（可选，英文逗号分隔；留空则按账号列表顺序依次用尽）</label>
+        <input class="input mono" id="routingAccountPriority" placeholder="例如：qwenwork-cn-uid1, qwenwork-cn-uid2">
       </div>
       <div class="field">
         <label>自定义别名映射（每行一条：<code>别名 = 目标模型1, 目标模型2</code>，多目标自动轮询）</label>
@@ -1399,11 +1415,84 @@ html.is-android-webview #toast{bottom:calc(76px + env(safe-area-inset-bottom));m
       <div>
         <div class="section-kicker">PROXY POOL</div>
         <h2>代理池管理</h2>
-        <p>支持国内 CN / 国际 Global 分别配置默认出口策略，默认直连，支持批量测速与一号一代理绑定</p>
+        <p>支持机场订阅节点池、双区默认出口策略、批量测速与真正的一号一 IP 自动分配</p>
       </div>
       <div class="actions">
         <button class="btn" onclick="openProxyAddModal()">+ 添加 / 批量导入代理</button>
+        <button class="btn btn-gold" id="btnAutoBindIP" onclick="autoBindProxies(this)">一键一号一 IP 自动分配</button>
         <button class="btn btn-outline" onclick="checkAllProxies()">批量测速</button>
+      </div>
+    </div>
+
+    <div class="notice notice-green android-only-tip">
+      Android 手机端默认自动复用系统 VPN（如 Clash / v2rayNG）或下方代理池 / 直连，无需下载桌面版代理内核。
+    </div>
+
+    <div class="card desktop-only-bridge" id="mihomoBridgeCard">
+      <div class="card-head">
+        <div>
+          <h3 class="card-title">机场订阅节点池</h3>
+          <span class="card-sub" id="mhKernelInfo">正在探测代理内核状态…</span>
+        </div>
+        <div class="actions" style="gap:6px">
+          <button class="btn btn-sm" id="btnMhDownload" onclick="startMihomoDownload()">一键下载内核</button>
+          <button class="btn btn-outline btn-sm" onclick="loadMihomoStatus()">刷新状态</button>
+        </div>
+      </div>
+
+      <div id="mhDownloadWrap" style="display:none;margin-bottom:12px">
+        <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--muted)">
+          <span id="mhDownloadText">准备下载…</span>
+          <span class="mono" id="mhDownloadPct">0%</span>
+        </div>
+        <div class="mh-prog-bar"><div class="mh-prog-fill" id="mhDownloadFill"></div></div>
+      </div>
+
+      <div class="form-grid" style="margin-bottom:10px">
+        <div class="field" style="margin-bottom:0">
+          <label>订阅链接 1</label>
+          <input class="input mono" id="mhSub1" placeholder="https://example.com/subscribe?token=...">
+        </div>
+        <div class="field" style="margin-bottom:0">
+          <label>订阅链接 2（可选）</label>
+          <input class="input mono" id="mhSub2" placeholder="https://...">
+        </div>
+        <div class="field" style="margin-bottom:0">
+          <label>订阅链接 3（可选）</label>
+          <input class="input mono" id="mhSub3" placeholder="https://...">
+        </div>
+        <div class="field" style="margin-bottom:0">
+          <label>最大节点数 / 定时测速（分钟）</label>
+          <div style="display:flex;gap:8px;align-items:center">
+            <input class="input mono" id="mhMaxNodes" type="number" min="1" max="5000" value="2000" style="width:100px">
+            <label style="display:flex;align-items:center;gap:4px;margin:0;white-space:nowrap;font-size:12px"><input type="checkbox" id="mhAutoProbe" checked> 自动测速</label>
+            <input class="input mono" id="mhProbeMin" type="number" min="1" max="1440" value="10" style="width:76px">
+          </div>
+        </div>
+      </div>
+
+      <div class="actions" style="margin-bottom:12px;gap:8px;flex-wrap:wrap">
+        <button class="btn btn-sm" id="btnMhSaveSub" onclick="saveMihomoSubscriptions(this)">保存订阅并同步节点</button>
+        <button class="btn btn-outline btn-sm" id="btnMhRefresh" onclick="refreshMihomoSubscriptions(this)">立即同步</button>
+        <button class="btn btn-outline btn-sm" id="btnMhProbe" onclick="probeMihomoNodes(this)">一键测速</button>
+        <button class="btn btn-gold btn-sm" id="btnMhToPool" onclick="mihomoNodesToPool(this)">选中加入代理池</button>
+        <button class="btn btn-danger btn-sm" id="btnMhDeleteSel" onclick="deleteMihomoNodes(this)">删除选中节点</button>
+        <button class="btn btn-outline btn-sm" id="btnMhRestore" onclick="restoreMihomoNodes(this)" style="display:none">恢复已删节点</button>
+      </div>
+
+      <div class="table-wrap" style="max-height:320px;overflow-y:auto">
+        <table class="m-card-table">
+          <thead>
+            <tr>
+              <th style="width:34px"><input type="checkbox" id="mhChkAll" onchange="toggleMihomoSelectAll(this.checked)"></th>
+              <th>节点名称</th>
+              <th>本地出口</th>
+              <th>延迟</th>
+              <th>测速时间</th>
+            </tr>
+          </thead>
+          <tbody id="mhNodesBody"><tr><td colspan="5" class="empty">尚未同步机场订阅节点；请先下载内核并填写订阅链接</td></tr></tbody>
+        </table>
       </div>
     </div>
 
@@ -1490,7 +1579,7 @@ html.is-android-webview #toast{bottom:calc(76px + env(safe-area-inset-bottom));m
       <div class="form-grid" style="margin-bottom:4px">
         <div>
           <div class="card-sub">当前版本</div>
-          <div class="mono" style="font-size:15px;font-weight:600;color:var(--green)" id="updCurVer">v1.1.1</div>
+          <div class="mono" style="font-size:15px;font-weight:600;color:var(--green)" id="updCurVer">v1.2.0</div>
         </div>
         <div>
           <div class="card-sub">最新版本状态</div>
@@ -1815,9 +1904,9 @@ html.is-android-webview #toast{bottom:calc(76px + env(safe-area-inset-bottom));m
     </div>
     <div class="modal-body">
       <div class="update-ver-row">
-        <span class="badge badge-muted mono" id="updModalCur">v1.1.1</span>
+        <span class="badge badge-muted mono" id="updModalCur">v1.2.0</span>
         <span style="color:var(--gold);font-weight:600">→</span>
-        <span class="badge badge-gold mono" id="updModalLatest">v1.1.1</span>
+        <span class="badge badge-gold mono" id="updModalLatest">v1.2.0</span>
         <span class="card-sub mono" id="updModalPub" style="margin-left:auto"></span>
       </div>
       <div class="card-sub" style="margin-top:12px">更新日志</div>
@@ -2065,8 +2154,8 @@ function switchPage(page){
   if(page === 'usage') loadTokenUsage();
   if(page === 'accounts') { loadProxies().then(loadAccounts); }
   if(page === 'models') loadModels();
-  if(page === 'proxies') loadProxies();
-  if(page === 'settings') { loadAPIKeys(); loadSettings(); loadLogs(); if(!cachedUpdateInfo) loadUpdateStatus(); else renderUpdateUI(); }
+  if(page === 'proxies') { loadProxies(); loadMihomoStatus(); }
+  if(page === 'settings') { loadAPIKeys(); loadSettings(); loadLogs(); if(!cachedUpdateInfo) loadUpdateStatus(false); else renderUpdateUI(false); }
 }
 document.querySelectorAll('#desktopNav a').forEach(a => a.addEventListener('click', e => {
   e.preventDefault(); switchPage(a.dataset.page);
@@ -2096,7 +2185,7 @@ function fmtWallets(w){
 async function loadOverview(toast = false){
   try {
     const d = await api('/api/admin/overview');
-    el('verTag').textContent = `v${d.version || '1.1.1'}`;
+    el('verTag').textContent = `v${d.version || '1.2.0'}`;
     const st = d.stats || {};
     const totalAcc = st.total_accounts || 0;
     animateKPI('statActive', st.active_accounts || 0, v => `${Math.round(v)} / ${totalAcc}`);
@@ -3026,6 +3115,9 @@ async function loadModels(){
     cachedModelEfforts = d.model_efforts || {};
     cachedModelVision = d.model_vision || {};
     el('routingPrefixMode').value = d.prefix_mode || 'both';
+    el('routingAccountSelection').value = d.account_selection || 'rr';
+    el('routingAccountPriority').value = (d.account_priority || []).join(', ');
+    toggleAccountPriorityField();
     const cnCnt = cachedModels.filter(m => m.site_id !== 'intl').length;
     const intlCnt = cachedModels.filter(m => m.site_id === 'intl').length;
     el('modelsMeta').textContent = `共 ${cachedModels.length} 个双区模型（国内 ${cnCnt} / 国际 ${intlCnt}）` + (d.synced_at && !String(d.synced_at).startsWith('0001') ? ` · 更新于 ${new Date(d.synced_at).toLocaleString()}` : '');
@@ -3190,6 +3282,10 @@ async function syncModelsNow(btn){
     catch(e){ showToast(e.message); }
   });
 }
+function toggleAccountPriorityField(){
+  const wrap = el('routingAccountPriorityWrap');
+  if(wrap) wrap.style.display = el('routingAccountSelection').value === 'ordered' ? 'block' : 'none';
+}
 async function saveRouting(customToast){
   const aliases = {};
   el('aliasesInput').value.split('\n').forEach(line => {
@@ -3201,11 +3297,15 @@ async function saveRouting(customToast){
     const vals = t.slice(eq + 1).split(',').map(x => x.trim()).filter(Boolean);
     if(k && vals.length) aliases[k] = vals;
   });
+  const accountPriority = (el('routingAccountPriority') ? el('routingAccountPriority').value : '')
+    .split(/[,\n]/).map(x => x.trim()).filter(Boolean);
   try {
     const d = await api('/api/admin/routing', {
       method:'PUT',
       body:JSON.stringify({
         prefix_mode: el('routingPrefixMode').value || 'both',
+        account_selection: el('routingAccountSelection') ? (el('routingAccountSelection').value || 'rr') : 'rr',
+        account_priority: accountPriority,
         disabled_models: cachedDisabledModels,
         aliases,
         model_efforts: cachedModelEfforts,
@@ -3312,6 +3412,243 @@ async function deleteProxy(id){
   if(!confirm('确认删除该代理节点吗？绑定它的账号将自动恢复默认出口。')) return;
   try{ await api(`/api/admin/proxies/${encodeURIComponent(id)}`, {method:'DELETE'}); showToast('节点已删除'); loadProxies(); }
   catch(e){ showToast(e.message); }
+}
+async function autoBindProxies(btn){
+  await withBtnLoading(btn, async () => {
+    try {
+      const d = await api('/api/admin/proxies/auto-bind', {method:'POST'});
+      showToast(d.message || '自动分配完成');
+      loadProxies();
+      loadAccounts();
+    } catch(e){ showToast(e.message); }
+  });
+}
+
+// ---- 4b. 机场订阅节点池（订阅代理桥） ----
+let cachedMihomo = {binary_found:false, running:false, enabled:false, nodes:[], subscriptions:['','',''], excluded_count:0};
+let mhDlTimer = null;
+let mhSelectedNames = new Set();
+
+function isAndroidWebView(){
+  return document.documentElement.classList.contains('is-android-webview');
+}
+async function loadMihomoStatus(){
+  if(isAndroidWebView()) return;
+  try {
+    const d = await api('/api/admin/mihomo/status');
+    cachedMihomo = d || cachedMihomo;
+    renderMihomoPanel(cachedMihomo);
+    if(d && d.download && d.download.status === 'downloading'){
+      startMihomoDownloadPoller();
+    }
+  } catch {}
+}
+function renderMihomoPanel(s){
+  if(!s) return;
+  const info = el('mhKernelInfo');
+  const dlBtn = el('btnMhDownload');
+  if(info){
+    const parts = [];
+    if(s.binary_found){
+      parts.push(`内核已就绪（${s.running ? '运行中' : '未启动'}）`);
+    } else {
+      parts.push(`未检测到代理内核（目标版本 ${s.target_version || 'v1.19.29'} · ${s.platform || ''}）`);
+    }
+    if(s.total_count > 0){
+      parts.push(`真实节点 ${s.total_count} 个（可用 ${s.healthy_count || 0} 个）`);
+    }
+    if(s.last_probe_at){
+      parts.push(`上次测速 ${s.last_probe_at}`);
+    }
+    if(s.last_error){
+      parts.push(`异常：${s.last_error}`);
+    }
+    info.textContent = parts.join(' · ');
+  }
+  if(dlBtn){
+    dlBtn.textContent = s.binary_found ? '重新下载内核' : '一键下载内核';
+  }
+  const subs = s.subscriptions || ['','',''];
+  if(el('mhSub1') && document.activeElement !== el('mhSub1')) el('mhSub1').value = subs[0] || '';
+  if(el('mhSub2') && document.activeElement !== el('mhSub2')) el('mhSub2').value = subs[1] || '';
+  if(el('mhSub3') && document.activeElement !== el('mhSub3')) el('mhSub3').value = subs[2] || '';
+  if(el('mhMaxNodes') && document.activeElement !== el('mhMaxNodes')) el('mhMaxNodes').value = s.max_nodes || 2000;
+  if(el('mhAutoProbe')) el('mhAutoProbe').checked = s.auto_probe_enabled !== false;
+  if(el('mhProbeMin') && document.activeElement !== el('mhProbeMin')) el('mhProbeMin').value = s.auto_probe_interval_min || 10;
+
+  const restoreBtn = el('btnMhRestore');
+  if(restoreBtn){
+    const exCnt = s.excluded_count || 0;
+    restoreBtn.style.display = exCnt > 0 ? '' : 'none';
+    restoreBtn.textContent = `恢复已删节点 (${exCnt})`;
+  }
+  renderMihomoDownloadState(s.download);
+  renderMihomoNodes(s.nodes || []);
+}
+function renderMihomoDownloadState(dl){
+  const wrap = el('mhDownloadWrap');
+  if(!wrap) return;
+  if(!dl || dl.status === 'idle'){
+    wrap.style.display = 'none';
+    return;
+  }
+  wrap.style.display = 'block';
+  const pct = Math.max(0, Math.min(100, Number(dl.percent || 0)));
+  if(el('mhDownloadFill')) el('mhDownloadFill').style.width = pct + '%';
+  if(el('mhDownloadPct')) el('mhDownloadPct').textContent = pct + '%';
+  if(el('mhDownloadText')) el('mhDownloadText').textContent = dl.message || dl.error || '';
+}
+function renderMihomoNodes(nodes){
+  const tbody = el('mhNodesBody');
+  if(!tbody) return;
+  const validSet = new Set(nodes.map(n => n.name));
+  mhSelectedNames.forEach(name => { if(!validSet.has(name)) mhSelectedNames.delete(name); });
+  if(!nodes.length){
+    tbody.innerHTML = '<tr><td colspan="5" class="empty">尚未同步机场订阅节点；请先下载内核并填写订阅链接</td></tr>';
+    if(el('mhChkAll')) el('mhChkAll').checked = false;
+    return;
+  }
+  tbody.innerHTML = nodes.map((n, idx) => {
+    const chk = mhSelectedNames.has(n.name) ? 'checked' : '';
+    let delayBadge = '<span class="badge badge-muted">未测速</span>';
+    if(n.delay > 0){
+      const cls = n.delay < 300 ? 'badge-ok' : (n.delay < 800 ? 'badge-warn' : 'badge-danger');
+      delayBadge = `<span class="badge ${cls} mono">${n.delay} ms</span>`;
+    } else if(n.delay < 0){
+      delayBadge = '<span class="badge badge-danger">超时</span>';
+    }
+    return `<tr>
+      <td><input type="checkbox" class="mh-node-chk" data-idx="${idx}" ${chk} onchange="toggleMihomoNodeSelect(${idx}, this.checked)"></td>
+      <td class="m-td-head"><strong>${esc(n.name)}</strong></td>
+      <td class="mono" data-label="本地出口">127.0.0.1:${n.port}</td>
+      <td data-label="延迟">${delayBadge}</td>
+      <td class="mono card-sub" data-label="测速时间">${esc(n.checked_at || '—')}</td>
+    </tr>`;
+  }).join('');
+  if(el('mhChkAll')) el('mhChkAll').checked = nodes.length > 0 && mhSelectedNames.size === nodes.length;
+}
+function toggleMihomoNodeSelect(idx, checked){
+  const nodes = cachedMihomo.nodes || [];
+  const item = nodes[idx];
+  if(!item) return;
+  if(checked) mhSelectedNames.add(item.name);
+  else mhSelectedNames.delete(item.name);
+  if(el('mhChkAll')) el('mhChkAll').checked = nodes.length > 0 && mhSelectedNames.size === nodes.length;
+}
+function toggleMihomoSelectAll(checked){
+  mhSelectedNames.clear();
+  const nodes = cachedMihomo.nodes || [];
+  if(checked){
+    nodes.forEach(n => mhSelectedNames.add(n.name));
+  }
+  document.querySelectorAll('.mh-node-chk').forEach(cb => { cb.checked = checked; });
+}
+async function startMihomoDownload(){
+  try {
+    const d = await api('/api/admin/mihomo/download', {method:'POST'});
+    showToast(d.message || '已开始下载内核');
+    if(d.download) renderMihomoDownloadState(d.download);
+    startMihomoDownloadPoller();
+  } catch(e){ showToast(e.message); }
+}
+function startMihomoDownloadPoller(){
+  clearInterval(mhDlTimer);
+  mhDlTimer = setInterval(async () => {
+    try {
+      const d = await api('/api/admin/mihomo/download/progress');
+      if(d.download) renderMihomoDownloadState(d.download);
+      if(!d.download || d.download.status !== 'downloading'){
+        clearInterval(mhDlTimer);
+        loadMihomoStatus();
+        if(d.download && d.download.status === 'done'){
+          showToast(d.download.message || '内核下载完成');
+        }
+      }
+    } catch {
+      clearInterval(mhDlTimer);
+    }
+  }, 600);
+}
+async function saveMihomoSubscriptions(btn){
+  const subs = [
+    el('mhSub1') ? el('mhSub1').value.trim() : '',
+    el('mhSub2') ? el('mhSub2').value.trim() : '',
+    el('mhSub3') ? el('mhSub3').value.trim() : ''
+  ];
+  await withBtnLoading(btn, async () => {
+    try {
+      const d = await api('/api/admin/mihomo/config', {
+        method:'PUT',
+        body:JSON.stringify({
+          subscriptions: subs,
+          max_nodes: Number(el('mhMaxNodes').value) || 2000,
+          auto_probe_enabled: el('mhAutoProbe').checked,
+          auto_probe_interval_min: Number(el('mhProbeMin').value) || 10
+        })
+      });
+      if(d.snapshot){ cachedMihomo = d.snapshot; renderMihomoPanel(d.snapshot); }
+      showToast(d.message || '订阅已保存');
+    } catch(e){ showToast(e.message); }
+  });
+}
+async function refreshMihomoSubscriptions(btn){
+  await withBtnLoading(btn, async () => {
+    try {
+      const d = await api('/api/admin/mihomo/refresh', {method:'POST'});
+      if(d.snapshot){ cachedMihomo = d.snapshot; renderMihomoPanel(d.snapshot); }
+      showToast(d.message || '订阅已同步');
+    } catch(e){ showToast(e.message); }
+  });
+}
+async function probeMihomoNodes(btn){
+  await withBtnLoading(btn, async () => {
+    try {
+      showToast('正在测速所有订阅节点…');
+      const d = await api('/api/admin/mihomo/probe', {method:'POST'});
+      if(d.snapshot){ cachedMihomo = d.snapshot; renderMihomoPanel(d.snapshot); }
+      showToast(d.message || '测速完成');
+    } catch(e){ showToast(e.message); }
+  });
+}
+async function mihomoNodesToPool(btn){
+  const names = Array.from(mhSelectedNames);
+  if(!names.length){ showToast('请先勾选要加入代理池的订阅节点'); return; }
+  await withBtnLoading(btn, async () => {
+    try {
+      const d = await api('/api/admin/mihomo/nodes/to-pool', {
+        method:'POST',
+        body:JSON.stringify({names})
+      });
+      showToast(d.message || '已加入代理节点池');
+      loadProxies();
+    } catch(e){ showToast(e.message); }
+  });
+}
+async function deleteMihomoNodes(btn){
+  const names = Array.from(mhSelectedNames);
+  if(!names.length){ showToast('请先勾选要删除的订阅节点'); return; }
+  if(!confirm(`确认删除选中的 ${names.length} 个订阅节点吗？关联的代理池节点也将同步清理。`)) return;
+  await withBtnLoading(btn, async () => {
+    try {
+      const d = await api('/api/admin/mihomo/nodes/delete', {
+        method:'POST',
+        body:JSON.stringify({names})
+      });
+      mhSelectedNames.clear();
+      if(d.snapshot){ cachedMihomo = d.snapshot; renderMihomoPanel(d.snapshot); }
+      showToast(d.message || '已删除节点');
+      loadProxies();
+    } catch(e){ showToast(e.message); }
+  });
+}
+async function restoreMihomoNodes(btn){
+  await withBtnLoading(btn, async () => {
+    try {
+      const d = await api('/api/admin/mihomo/nodes/restore', {method:'POST'});
+      if(d.snapshot){ cachedMihomo = d.snapshot; renderMihomoPanel(d.snapshot); }
+      showToast(d.message || '已恢复被删除的节点');
+    } catch(e){ showToast(e.message); }
+  });
 }
 
 // ---- 5. 设置、API Key 与日志 ----
@@ -3421,6 +3758,8 @@ async function clearLogs(){
 // ---- 6. GitHub Release 更新检查 ----
 const UPDATE_DISMISS_KEY = 'qw_dismissed_update_ver';
 let cachedUpdateInfo = null;
+let autoPromptedUpdateVer = '';
+let updatePollTimer = null;
 
 function getDismissedUpdateVer(){
   try { return localStorage.getItem(UPDATE_DISMISS_KEY) || ''; } catch { return ''; }
@@ -3431,7 +3770,7 @@ function setDismissedUpdateVer(ver){
     else localStorage.removeItem(UPDATE_DISMISS_KEY);
   } catch {}
 }
-function renderUpdateUI(){
+function renderUpdateUI(allowAutoPopup = false){
   const info = cachedUpdateInfo;
   const badge = el('updateHeaderBadge');
   const mobOv = el('mobileUpdateBannerOverview');
@@ -3444,25 +3783,30 @@ function renderUpdateUI(){
     if(btnView) btnView.style.display = 'none';
     return;
   }
-  const cur = info.current_version || 'v1.1.1';
+  const cur = info.current_version || 'v1.2.0';
   const latest = info.latest_version || cur;
   const repo = info.repo || 'VVVVVVVILK/QwenWork2API';
   const repoURL = info.repo_url || ('https://github.com/' + repo);
+  const hasCheckedAt = !!(info.checked_at && !String(info.checked_at).startsWith('0001'));
   if(el('updCurVer')) el('updCurVer').textContent = cur;
   if(el('updRepoLink')){
     el('updRepoLink').textContent = repo;
     el('updRepoLink').href = repoURL;
   }
   if(el('updCheckedAt')){
-    el('updCheckedAt').textContent = (info.checked_at && !String(info.checked_at).startsWith('0001'))
+    el('updCheckedAt').textContent = hasCheckedAt
       ? new Date(info.checked_at).toLocaleString()
-      : '尚未检查';
+      : (info.last_error ? '检查失败' : '尚未检查');
   }
   if(el('updLatestVer')){
     if(!info.enabled){
       el('updLatestVer').innerHTML = '<span class="badge badge-muted">已禁用检查</span>';
     } else if(info.has_update){
       el('updLatestVer').innerHTML = `<span class="badge badge-gold">发现新版 ${esc(latest)}</span>`;
+    } else if(info.last_error){
+      el('updLatestVer').innerHTML = `<span class="badge badge-warn" title="${esc(info.last_error)}">检查失败（可重试）</span> <span class="card-sub" style="font-size:12px">${esc(info.last_error)}</span>`;
+    } else if(!hasCheckedAt){
+      el('updLatestVer').innerHTML = '<span class="badge badge-muted">后台检查中…</span>';
     } else {
       el('updLatestVer').innerHTML = `<span class="badge badge-ok">已是最新 (${esc(cur)})</span>`;
     }
@@ -3485,12 +3829,17 @@ function renderUpdateUI(){
     if(el('mobUpdTitleSet')) el('mobUpdTitleSet').textContent = `发现新版本 ${latest}`;
     if(el('mobUpdSubSet')) el('mobUpdSubSet').textContent = `当前 ${cur} · 点击查看更新内容`;
   }
+
+  if(allowAutoPopup && showAlert && autoPromptedUpdateVer !== latest && !document.querySelector('.modal-mask.show')){
+    autoPromptedUpdateVer = latest;
+    openUpdateModal();
+  }
 }
-async function loadUpdateStatus(){
+async function loadUpdateStatus(allowAutoPopup = false){
   try {
     const d = await api('/api/admin/update');
     cachedUpdateInfo = d;
-    renderUpdateUI();
+    renderUpdateUI(allowAutoPopup);
   } catch {
     // 静默忽略，不弹错误框
   }
@@ -3502,12 +3851,17 @@ async function manualCheckUpdate(btn){
       cachedUpdateInfo = d;
       if(d.has_update && d.latest_version){
         setDismissedUpdateVer('');
-        renderUpdateUI();
+        autoPromptedUpdateVer = d.latest_version;
+        renderUpdateUI(false);
         openUpdateModal();
       } else {
-        renderUpdateUI();
-        const cur = d.current_version || 'v1.1.1';
-        showToast(d.throttled ? `刚刚已检查，当前为最新版本 ${cur}` : `当前已是最新版本 ${cur}`);
+        renderUpdateUI(false);
+        if(d.last_error){
+          showToast(`检查更新失败：${d.last_error}`);
+        } else {
+          const cur = d.current_version || 'v1.2.0';
+          showToast(d.throttled ? `刚刚已检查，当前为最新版本 ${cur}` : `当前已是最新版本 ${cur}`);
+        }
       }
     } catch {
       showToast('暂时无法连接 GitHub，请稍后再试');
@@ -3517,8 +3871,8 @@ async function manualCheckUpdate(btn){
 function openUpdateModal(){
   const info = cachedUpdateInfo;
   if(!info) return;
-  el('updModalCur').textContent = info.current_version || 'v1.1.1';
-  el('updModalLatest').textContent = info.latest_version || info.current_version || 'v1.1.1';
+  el('updModalCur').textContent = info.current_version || 'v1.2.0';
+  el('updModalLatest').textContent = info.latest_version || info.current_version || 'v1.2.0';
   el('updModalPub').textContent = info.published_at ? ('发布于 ' + new Date(info.published_at).toLocaleString()) : '';
   el('updModalNotes').textContent = info.release_notes || '本次发布暂无详细更新说明，可前往 GitHub Release 页面查看完整变更。';
   openModal('modalUpdate');
@@ -3532,7 +3886,7 @@ function dismissCurrentUpdate(){
     setDismissedUpdateVer(cachedUpdateInfo.latest_version);
   }
   closeModal('modalUpdate');
-  renderUpdateUI();
+  renderUpdateUI(false);
   showToast('已忽略该版本更新提醒');
 }
 
@@ -3544,7 +3898,12 @@ async function initDashboard(){
     staggerReveal(el('page-' + currentPage), '.card');
   });
   await loadOverview();
-  loadUpdateStatus();
+  // 三段式自动补查，精准衔接后端开机第 3 秒首检完成时机，并支持发现新版自动弹窗提醒
+  loadUpdateStatus(true);
+  setTimeout(() => loadUpdateStatus(true), 4500);
+  setTimeout(() => loadUpdateStatus(true), 10000);
+  clearInterval(updatePollTimer);
+  updatePollTimer = setInterval(() => loadUpdateStatus(false), 30 * 60 * 1000);
   clearInterval(logTimer);
   logTimer = setInterval(() => {
     if(currentPage === 'settings' && el('logAutoRefresh').checked) loadLogs();

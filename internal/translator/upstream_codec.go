@@ -29,6 +29,7 @@ func PrepareNativeUpstreamRequest(raw []byte, model protocol.ModelInfo, proto pr
 			}
 		}
 	}
+	stripClientTrackingFields(body)
 	body["model"] = model.Key
 	body["stream"] = true
 	eff := model.SanitizeEffort(resolvedEffort)
@@ -62,6 +63,30 @@ func PrepareNativeUpstreamRequest(raw []byte, model protocol.ModelInfo, proto pr
 		}
 	}
 	return json.Marshal(body)
+}
+
+// stripClientTrackingFields 在同协议直通发往 MaaS 前剥离第三方客户端透传的会话/用户追踪字段，
+// 防止多账号共用同一客户端时被上游关联串号。
+func stripClientTrackingFields(body map[string]any) {
+	if body == nil {
+		return
+	}
+	for _, key := range []string{
+		"user",
+		"prompt_cache_key",
+		"session_id",
+		"conversation_id",
+		"previous_response_id",
+	} {
+		delete(body, key)
+	}
+	if meta, ok := body["metadata"].(map[string]any); ok && meta != nil {
+		delete(meta, "user_id")
+		delete(meta, "session_id")
+		if len(meta) == 0 {
+			delete(body, "metadata")
+		}
+	}
 }
 
 func applyAnthropicThinkingAndEffort(body map[string]any, eff string, preserveExistingThinking bool) {

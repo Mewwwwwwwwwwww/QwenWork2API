@@ -101,3 +101,14 @@ type CheckResult struct {
 	Error     string    `json:"error,omitempty"`
 	CheckedAt time.Time `json:"-"`
 }
+
+// AutoBindResult 汇总「一键一号一 IP 自动分配」结果。
+type AutoBindResult struct {
+	TotalAccounts  int               `json:"total_accounts"`
+	AssignedCount  int               `json:"assigned_count"`
+	SkippedAlready int               `json:"skipped_already"`
+	SharedFallback int               `json:"shared_fallback"`
+	AvailableNodes int               `json:"available_nodes"`
+	Assignments    map[string]string `json:"assignments,omitempty"`
+	Message        string            `json:"message"`
+}

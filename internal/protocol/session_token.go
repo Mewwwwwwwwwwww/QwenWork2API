@@ -26,9 +26,10 @@ const (
 
 var reUUID = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 
-// NormalizeDesktopSessionUUID 将任意会话键确定性映射为标准 RFC-4122 v5 形态 UUID：
+// NormalizeDesktopSessionUUID 将任意会话键确定性映射为标准 RFC-4122 v4 形态 UUID：
 // - 已是合法 UUID 时转小写原样保留；
-// - 非 UUID 会话键通过 SHA-256 确定性映射为稳定 v5 UUID，使同一会话多轮共享 MaaS 会话与 Prompt Cache。
+// - 非 UUID 会话键通过 SHA-256 确定性映射为稳定 v4 形态 UUID（与官方桌面端 crypto.randomUUID 一致），
+//   使同一会话多轮共享 MaaS 会话与 Prompt Cache。
 func NormalizeDesktopSessionUUID(sessionID string) string {
 	trimmed := strings.TrimSpace(sessionID)
 	if trimmed == "" {
@@ -38,7 +39,25 @@ func NormalizeDesktopSessionUUID(sessionID string) string {
 		return strings.ToLower(trimmed)
 	}
 	sum := sha256.Sum256([]byte("qwenwork2api-session:" + trimmed))
-	sum[6] = (sum[6] & 0x0f) | 0x50
+	sum[6] = (sum[6] & 0x0f) | 0x40
+	sum[8] = (sum[8] & 0x3f) | 0x80
+	h := hex.EncodeToString(sum[:16])
+	return fmt.Sprintf("%s-%s-%s-%s-%s", h[0:8], h[8:12], h[12:16], h[16:20], h[20:32])
+}
+
+// NormalizeAccountSessionUUID 将账号 ID 混入会话映射键并生成确定性 RFC-4122 v4 形态 UUID，
+// 防止切号或相同 prompt 时不同账号向 /api/desktop-sessions 提交相同 session_id。
+func NormalizeAccountSessionUUID(accountID, sessionID string) string {
+	trimmedSess := strings.TrimSpace(sessionID)
+	if trimmedSess == "" {
+		return ""
+	}
+	trimmedAcc := strings.TrimSpace(accountID)
+	if trimmedAcc == "" {
+		return NormalizeDesktopSessionUUID(trimmedSess)
+	}
+	sum := sha256.Sum256([]byte("qwenwork2api-session:" + trimmedAcc + ":" + trimmedSess))
+	sum[6] = (sum[6] & 0x0f) | 0x40
 	sum[8] = (sum[8] & 0x3f) | 0x80
 	h := hex.EncodeToString(sum[:16])
 	return fmt.Sprintf("%s-%s-%s-%s-%s", h[0:8], h[8:12], h[12:16], h[16:20], h[20:32])

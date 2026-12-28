@@ -486,12 +486,12 @@ func (s *Server) wrapUsageSniffer(body io.ReadCloser, acc *accounts.Account, mod
 }
 
 func (s *Server) sendUpstream(ctx context.Context, acc *accounts.Account, model protocol.ModelInfo, stickyKey string, body []byte) (*http.Response, *protocol.UpstreamError) {
-	controlClient := s.pool.ControlClientFor(acc.ID, acc.SiteID, 15*time.Second)
-	streamClient := s.pool.StreamClientFor(acc.ID, acc.SiteID)
+	controlClient, streamClient := s.pool.ClientsForRequest(acc.ID, acc.SiteID, 15*time.Second)
 	sessionMgr := s.pool.SessionManagerForAccount(acc.ID, acc.SiteID)
 	host := s.pool.HostTokenInfoFor(acc)
+	scopedSessionID := protocol.NormalizeAccountSessionUUID(acc.ID, stickyKey)
 
-	resp, err := protocol.SendUpstreamRequest(ctx, controlClient, streamClient, sessionMgr, host, stickyKey, model.Format, body, "text/event-stream")
+	resp, err := protocol.SendUpstreamRequest(ctx, controlClient, streamClient, sessionMgr, host, scopedSessionID, model.Format, body, "text/event-stream")
 	if err != nil {
 		var uerr *protocol.UpstreamError
 		if errors.As(err, &uerr) {

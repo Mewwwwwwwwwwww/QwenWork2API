@@ -56,7 +56,13 @@ func FetchAccountOverview(ctx context.Context, client *http.Client, siteID SiteI
 		return nil, &UpstreamError{StatusCode: http.StatusUnauthorized, Kind: ErrorKindAuth, Message: "缺少访问令牌"}
 	}
 	if client == nil {
-		client = &http.Client{Timeout: 15 * time.Second}
+		client = &http.Client{Timeout: 20 * time.Second}
+	}
+	reqCtx := ctx
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		reqCtx, cancel = context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
 	}
 	site := SiteOf(siteID)
 	gw := strings.TrimRight(strings.TrimSpace(gatewayOrigin), "/")
@@ -74,11 +80,11 @@ func FetchAccountOverview(ctx context.Context, client *http.Client, siteID SiteI
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		ctxPayload, errCtx = adapterGetJSON(ctx, client, site, gw, AccountContextPath, token)
+		ctxPayload, errCtx = adapterGetJSON(reqCtx, client, site, gw, AccountContextPath, token)
 	}()
 	go func() {
 		defer wg.Done()
-		walletsPayload, errWallets = adapterGetJSON(ctx, client, site, gw, UserWalletsPath, token)
+		walletsPayload, errWallets = adapterGetJSON(reqCtx, client, site, gw, UserWalletsPath, token)
 	}()
 	wg.Wait()
 
@@ -96,7 +102,7 @@ func FetchAccountOverview(ctx context.Context, client *http.Client, siteID SiteI
 	}
 
 	if !ov.IsPersonalVersion {
-		if entPayload, errEnt := adapterGetJSON(ctx, client, site, gw, EnterpriseQuotaPath, token); errEnt == nil {
+		if entPayload, errEnt := adapterGetJSON(reqCtx, client, site, gw, EnterpriseQuotaPath, token); errEnt == nil {
 			if entData, errU := unwrapAdapterData(entPayload); errU == nil {
 				if rst := firstStr(entData, "next_used_reset_at", "nextUsedResetAt"); rst != "" {
 					ov.NextResetAt = rst

@@ -18,6 +18,7 @@ import (
 	"qwenwork2api/internal/config"
 	"qwenwork2api/internal/gateway"
 	"qwenwork2api/internal/logging"
+	"qwenwork2api/internal/mihomo"
 	"qwenwork2api/internal/proxypool"
 	"qwenwork2api/internal/scheduler"
 )
@@ -54,6 +55,20 @@ func main() {
 	sched := scheduler.New(cfgMgr, pool, logger)
 	srvHandler := gateway.NewServer(cfgMgr, pool, proxies, logger)
 
+	baseDir, _ := os.Getwd()
+	if exe, errExe := os.Executable(); errExe == nil {
+		exeDir := filepath.Dir(exe)
+		if exeDir != "" && !strings.Contains(strings.ToLower(exeDir), "go-build") {
+			baseDir = exeDir
+		}
+	}
+	mihomoMgr, errMh := mihomo.NewManager(baseDir, cfg.DataDir, logger)
+	if errMh != nil {
+		logger.Warn("Mihomo", "初始化订阅代理桥失败: %v", errMh)
+	} else {
+		srvHandler.SetMihomoManager(mihomoMgr)
+	}
+
 	stats := pool.Stats()
 	banner.Print(os.Stdout, banner.Info{
 		ListenAddr: listenAddr,
@@ -68,6 +83,9 @@ func main() {
 	rootCtx, cancelRoot := context.WithCancel(context.Background())
 	defer cancelRoot()
 	sched.Start(rootCtx)
+	if mihomoMgr != nil {
+		mihomoMgr.Start(rootCtx)
+	}
 	srvHandler.StartBackgroundUpdateCheck(rootCtx)
 	if upgraded, prevVer := detectAndRecordRuntimeVersion(cfg.DataDir, config.Version); upgraded {
 		logger.Info("Startup", "检测到版本升级（%s -> v%s），正在强制同步全区模型目录...", prevVer, config.Version)
@@ -106,6 +124,9 @@ func main() {
 	}
 
 	cancelRoot()
+	if mihomoMgr != nil {
+		mihomoMgr.Stop()
+	}
 	sched.Stop()
 
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 10*time.Second)

@@ -2,6 +2,8 @@ package scheduler
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"sync"
 	"time"
 
@@ -16,12 +18,13 @@ type Scheduler struct {
 	pool   *accounts.Pool
 	logger *logging.Logger
 
-	mu             sync.Mutex
-	lastBalanceAt  time.Time
-	lastModelAt    time.Time
-	stopCh         chan struct{}
-	doneCh         chan struct{}
-	started        bool
+	mu            sync.Mutex
+	lastBalanceAt time.Time
+	lastModelAt   time.Time
+	stopCh        chan struct{}
+	doneCh        chan struct{}
+	cancel        context.CancelFunc
+	started       bool
 }
 
 // New 创建后台定时任务调度器。
@@ -40,15 +43,17 @@ func (s *Scheduler) Start(ctx context.Context) {
 		s.mu.Unlock()
 		return
 	}
+	runCtx, cancel := context.WithCancel(ctx)
 	s.started = true
 	s.stopCh = make(chan struct{})
 	s.doneCh = make(chan struct{})
+	s.cancel = cancel
 	s.mu.Unlock()
 
-	go s.run(ctx)
+	go s.run(runCtx)
 }
 
-// Stop 优雅停止后台调度器。
+// Stop 优雅停止后台调度器（立即取消飞行中的后台巡检请求，确保 systemctl stop 不被阻塞）。
 func (s *Scheduler) Stop() {
 	s.mu.Lock()
 	if !s.started {
@@ -57,8 +62,13 @@ func (s *Scheduler) Stop() {
 	}
 	s.started = false
 	close(s.stopCh)
+	cancel := s.cancel
+	s.cancel = nil
 	done := s.doneCh
 	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	<-done
 }
 
@@ -121,7 +131,9 @@ func (s *Scheduler) tick(ctx context.Context) {
 	s.mu.Unlock()
 
 	if needModel {
-		_, _ = s.pool.SyncModels(ctx)
+		modelCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+		_, _ = s.pool.SyncModels(modelCtx)
+		cancel()
 	}
 	if needBalance {
 		n := s.pool.RefreshAllBalances(ctx, "auto")
@@ -138,9 +150,26 @@ func (s *Scheduler) renewExpiringTokens(ctx context.Context) {
 	}
 	lead := time.Duration(leadSec) * time.Second
 	ids := s.pool.AccountsNeedingRenew(lead)
-	for _, id := range ids {
+	for i, id := range ids {
 		if ctx.Err() != nil {
 			return
+		}
+		if i > 0 {
+			var b [4]byte
+			jitter := 1500 * time.Millisecond
+			if _, err := rand.Read(b[:]); err == nil {
+				jitter = time.Second + time.Duration(binary.BigEndian.Uint32(b[:])%2001)*time.Millisecond
+			}
+			timer := time.NewTimer(jitter)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-s.stopCh:
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
 		}
 		acc, ok := s.pool.GetByID(id)
 		if !ok || !acc.IsAutoRenew() {

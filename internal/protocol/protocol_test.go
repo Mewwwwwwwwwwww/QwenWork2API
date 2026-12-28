@@ -780,3 +780,41 @@ func TestClassifyFailureQuotaScopeAndRedactJSONTokens(t *testing.T) {
 		t.Fatalf("expected redacted JSON access_token, got: %s", red)
 	}
 }
+
+func TestDesktopPlatformSpoofingAndAccountScopedUUIDv4(t *testing.T) {
+	// 1. Linux / Android 均映射为合法官方桌面端 win32 / x64
+	if p, a := desktopPlatformNameFor("linux"), desktopArchNameFor("linux", "amd64"); p != "win32" || a != "x64" {
+		t.Fatalf("linux/amd64 must spoof win32/x64, got %s/%s", p, a)
+	}
+	if p, a := desktopPlatformNameFor("linux"), desktopArchNameFor("linux", "arm64"); p != "win32" || a != "x64" {
+		t.Fatalf("linux/arm64 must spoof win32/x64, got %s/%s", p, a)
+	}
+	if p, a := desktopPlatformNameFor("android"), desktopArchNameFor("android", "arm64"); p != "win32" || a != "x64" {
+		t.Fatalf("android/arm64 must spoof win32/x64, got %s/%s", p, a)
+	}
+	if p, a := desktopPlatformNameFor("darwin"), desktopArchNameFor("darwin", "arm64"); p != "darwin" || a != "arm64" {
+		t.Fatalf("darwin/arm64 must stay darwin/arm64, got %s/%s", p, a)
+	}
+
+	// 2. NormalizeDesktopSessionUUID 与 NormalizeAccountSessionUUID 均为 RFC-4122 v4 形态且跨账号严格隔离
+	uDesk := NormalizeDesktopSessionUUID("prompt-hash-abc")
+	partsDesk := strings.Split(uDesk, "-")
+	if len(partsDesk) != 5 || !strings.HasPrefix(partsDesk[2], "4") {
+		t.Fatalf("expected UUID v4 version nibble '4', got %q", uDesk)
+	}
+
+	rawSharedUUID := "11111111-2222-4333-8444-555555555555"
+	accA1 := NormalizeAccountSessionUUID("acc-alpha", rawSharedUUID)
+	accA2 := NormalizeAccountSessionUUID("acc-alpha", rawSharedUUID)
+	accB1 := NormalizeAccountSessionUUID("acc-beta", rawSharedUUID)
+	if accA1 != accA2 {
+		t.Fatalf("same account + session must be deterministic: %s vs %s", accA1, accA2)
+	}
+	if accA1 == accB1 || accA1 == rawSharedUUID {
+		t.Fatalf("different accounts must never collide on session_id: accA=%s accB=%s raw=%s", accA1, accB1, rawSharedUUID)
+	}
+	partsAcc := strings.Split(accA1, "-")
+	if len(partsAcc) != 5 || !strings.HasPrefix(partsAcc[2], "4") {
+		t.Fatalf("expected account-scoped UUID v4 nibble '4', got %q", accA1)
+	}
+}

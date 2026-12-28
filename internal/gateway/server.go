@@ -10,6 +10,7 @@ import (
 	"qwenwork2api/internal/accounts"
 	"qwenwork2api/internal/config"
 	"qwenwork2api/internal/logging"
+	"qwenwork2api/internal/mihomo"
 	"qwenwork2api/internal/proxypool"
 	"qwenwork2api/internal/updater"
 	"qwenwork2api/internal/usage"
@@ -18,13 +19,14 @@ import (
 
 // Server 是 QwenWork2API 的统一 HTTP 网关与 Web 控制台服务端。
 type Server struct {
-	cfgMgr  *config.Manager
-	pool    *accounts.Pool
-	proxies *proxypool.Manager
-	usage   *usage.Tracker
-	updater *updater.Checker
-	logger  *logging.Logger
-	mux     *http.ServeMux
+	cfgMgr    *config.Manager
+	pool      *accounts.Pool
+	proxies   *proxypool.Manager
+	mihomoMgr *mihomo.Manager
+	usage     *usage.Tracker
+	updater   *updater.Checker
+	logger    *logging.Logger
+	mux       *http.ServeMux
 
 	sessionMu     sync.RWMutex
 	panelSessions map[string]panelSession
@@ -42,7 +44,7 @@ func NewServer(cfgMgr *config.Manager, pool *accounts.Pool, proxies *proxypool.M
 		pool:          pool,
 		proxies:       proxies,
 		usage:         usage.NewTracker(cfgMgr.Get().DataDir, logger),
-		updater:       updater.NewChecker(config.Version, updater.ResolveRepoFromEnv(), logger),
+		updater:       updater.NewChecker(config.Version, updater.ResolveRepoFromEnv(), nil, logger),
 		logger:        logger,
 		mux:           http.NewServeMux(),
 		panelSessions: make(map[string]panelSession),
@@ -52,10 +54,15 @@ func NewServer(cfgMgr *config.Manager, pool *accounts.Pool, proxies *proxypool.M
 	return s
 }
 
-// StartBackgroundUpdateCheck 启动后延迟 5 秒在后台静默检查一次 GitHub Release 更新。
+// SetMihomoManager 注入订阅代理桥管理器。
+func (s *Server) SetMihomoManager(m *mihomo.Manager) {
+	s.mihomoMgr = m
+}
+
+// StartBackgroundUpdateCheck 启动后延迟 3 秒静默首检，并每 6 小时自动循环复查 GitHub Release 更新。
 func (s *Server) StartBackgroundUpdateCheck(ctx context.Context) {
 	if s.updater != nil {
-		s.updater.StartBackgroundCheck(ctx, 5*time.Second)
+		s.updater.StartBackgroundCheck(ctx, 3*time.Second)
 	}
 }
 
@@ -132,15 +139,27 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/admin/models/sync", s.withPanelAuth(s.handleAdminSyncModels))
 	s.mux.HandleFunc("PUT /api/admin/routing", s.withPanelAuth(s.handleAdminUpdateRouting))
 
-	// 代理池
+	// 代理池与一号一 IP 自动分配
 	s.mux.HandleFunc("GET /api/admin/proxies", s.withPanelAuth(s.handleAdminListProxies))
 	s.mux.HandleFunc("POST /api/admin/proxies", s.withPanelAuth(s.handleAdminAddProxy))
 	s.mux.HandleFunc("POST /api/admin/proxies/bulk", s.withPanelAuth(s.handleAdminBulkImportProxies))
 	s.mux.HandleFunc("POST /api/admin/proxies/check-all", s.withPanelAuth(s.handleAdminCheckAllProxies))
+	s.mux.HandleFunc("POST /api/admin/proxies/auto-bind", s.withPanelAuth(s.handleAdminAutoBindProxies))
 	s.mux.HandleFunc("PUT /api/admin/proxies/settings", s.withPanelAuth(s.handleAdminUpdateProxySettings))
 	s.mux.HandleFunc("PUT /api/admin/proxies/{id}", s.withPanelAuth(s.handleAdminUpdateProxy))
 	s.mux.HandleFunc("DELETE /api/admin/proxies/{id}", s.withPanelAuth(s.handleAdminDeleteProxy))
 	s.mux.HandleFunc("POST /api/admin/proxies/{id}/check", s.withPanelAuth(s.handleAdminCheckProxy))
+
+	// 订阅代理桥（mihomo）
+	s.mux.HandleFunc("GET /api/admin/mihomo/status", s.withPanelAuth(s.handleAdminMihomoStatus))
+	s.mux.HandleFunc("POST /api/admin/mihomo/download", s.withPanelAuth(s.handleAdminMihomoDownloadStart))
+	s.mux.HandleFunc("GET /api/admin/mihomo/download/progress", s.withPanelAuth(s.handleAdminMihomoDownloadProgress))
+	s.mux.HandleFunc("PUT /api/admin/mihomo/config", s.withPanelAuth(s.handleAdminMihomoConfigUpdate))
+	s.mux.HandleFunc("POST /api/admin/mihomo/refresh", s.withPanelAuth(s.handleAdminMihomoRefresh))
+	s.mux.HandleFunc("POST /api/admin/mihomo/probe", s.withPanelAuth(s.handleAdminMihomoProbe))
+	s.mux.HandleFunc("POST /api/admin/mihomo/nodes/delete", s.withPanelAuth(s.handleAdminMihomoDeleteNodes))
+	s.mux.HandleFunc("POST /api/admin/mihomo/nodes/restore", s.withPanelAuth(s.handleAdminMihomoRestoreNodes))
+	s.mux.HandleFunc("POST /api/admin/mihomo/nodes/to-pool", s.withPanelAuth(s.handleAdminMihomoNodesToPool))
 
 	// 系统设置与日志
 	s.mux.HandleFunc("GET /api/admin/settings", s.withPanelAuth(s.handleAdminGetSettings))

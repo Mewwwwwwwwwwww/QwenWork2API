@@ -30,20 +30,33 @@ func ResolveDeviceType() string {
 }
 
 func desktopPlatformName() string {
-	switch runtime.GOOS {
-	case "windows":
-		return "win32"
+	return desktopPlatformNameFor(runtime.GOOS)
+}
+
+// desktopPlatformNameFor 映射桌面端平台标识：在 Linux 服务器 / Android 环境下伪装为合法官方桌面端 win32，
+// 避免暴露非官方桌面平台特征。
+func desktopPlatformNameFor(goos string) string {
+	switch strings.ToLower(strings.TrimSpace(goos)) {
 	case "darwin":
 		return "darwin"
-	case "linux", "android":
-		return "linux"
+	case "windows", "linux", "android":
+		return "win32"
 	default:
-		return runtime.GOOS
+		return "win32"
 	}
 }
 
 func desktopArchName() string {
-	switch runtime.GOARCH {
+	return desktopArchNameFor(runtime.GOOS, runtime.GOARCH)
+}
+
+// desktopArchNameFor 映射桌面端架构标识：在 Linux / Android 环境下固定为 x64，与 win32/x64 官方桌面端组合一致。
+func desktopArchNameFor(goos, goarch string) string {
+	switch strings.ToLower(strings.TrimSpace(goos)) {
+	case "linux", "android":
+		return "x64"
+	}
+	switch strings.ToLower(strings.TrimSpace(goarch)) {
 	case "amd64":
 		return "x64"
 	case "386":
@@ -51,7 +64,7 @@ func desktopArchName() string {
 	case "arm64":
 		return "arm64"
 	default:
-		return runtime.GOARCH
+		return "x64"
 	}
 }
 

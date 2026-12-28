@@ -3,6 +3,7 @@ package accounts
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -438,5 +439,214 @@ func TestDeleteAccountCleansRefreshLocks(t *testing.T) {
 	pool.sessionMu.Unlock()
 	if hasSessAfter {
 		t.Fatalf("DeleteAccount leaked sessions entry for %s", acc.ID)
+	}
+}
+
+func TestOrderedAccountSelectionAndPriority(t *testing.T) {
+	pool := newTestPool(t)
+	a1, _ := pool.SaveNewCredential(&Credential{SiteID: protocol.SiteCN, UID: "u_ord_1", Name: "Ord1", AccessToken: "t1", ExpiresAt: time.Now().Add(time.Hour), Enabled: true})
+	a2, _ := pool.SaveNewCredential(&Credential{SiteID: protocol.SiteCN, UID: "u_ord_2", Name: "Ord2", AccessToken: "t2", ExpiresAt: time.Now().Add(time.Hour), Enabled: true})
+	a3, _ := pool.SaveNewCredential(&Credential{SiteID: protocol.SiteCN, UID: "u_ord_3", Name: "Ord3", AccessToken: "t3", ExpiresAt: time.Now().Add(time.Hour), Enabled: true})
+
+	_, err := pool.cfgMgr.Update(func(c *config.Config) error {
+		c.Routing.AccountSelection = "ordered"
+		c.Routing.AccountPriority = []string{a2.ID, a3.ID}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Update routing: %v", err)
+	}
+
+	// ordered 模式下无 stickyKey 连续多次选号应始终优先命中 a2（单号优先用尽）
+	for i := 0; i < 4; i++ {
+		got, err := pool.SelectAccount(protocol.SiteCN, "", nil)
+		if err != nil || got.ID != a2.ID {
+			t.Fatalf("attempt %d: expected priority account %s, got %+v err=%v", i+1, a2.ID, got, err)
+		}
+	}
+
+	// a2 耗尽后，应自动切到次优 a3
+	pool.ReportFailure(a2.ID, &protocol.UpstreamError{Kind: protocol.ErrorKindQuota, Message: "quota exceeded"})
+	gotNext, err := pool.SelectAccount(protocol.SiteCN, "", nil)
+	if err != nil || gotNext.ID != a3.ID {
+		t.Fatalf("after a2 exhausted expected %s, got %+v err=%v", a3.ID, gotNext, err)
+	}
+
+	// a3 也被排除后，回落至剩余健康账号 a1
+	gotLast, err := pool.SelectAccount(protocol.SiteCN, "", map[string]bool{a3.ID: true})
+	if err != nil || gotLast.ID != a1.ID {
+		t.Fatalf("after a3 excluded expected %s, got %+v err=%v", a1.ID, gotLast, err)
+	}
+}
+
+func TestRefreshAllBalancesSkipsExhaustedOnAutoAndClientsForRequestSameProxy(t *testing.T) {
+	pool := newTestPool(t)
+	var hitTokens sync.Map
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitTokens.Store(r.Header.Get("Authorization"), true)
+		switch r.URL.Path {
+		case "/api/v1/adapter/user/account-context":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"user":  map[string]any{"id": "u_ok", "name": "OK"},
+				"quota": map[string]any{"total": 100, "used": 10, "remaining": 90},
+			})
+		case "/api/v1/adapter/user/wallets":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"daily_credits": map[string]any{"total_balance": 90},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	pool.SetTestOverrides(map[protocol.SiteID]string{protocol.SiteCN: ts.URL}, func(string, protocol.SiteID, time.Duration) *http.Client {
+		return ts.Client()
+	})
+	var jitterCalls atomic.Int32
+	pool.SetBalanceJitterForTest(func() time.Duration {
+		jitterCalls.Add(1)
+		return 1 * time.Millisecond
+	})
+
+	a1, _ := pool.SaveNewCredential(&Credential{SiteID: protocol.SiteCN, UID: "u_bal_1", Name: "B1", AccessToken: "at_active_1", ExpiresAt: time.Now().Add(time.Hour), Enabled: true})
+	a2, _ := pool.SaveNewCredential(&Credential{SiteID: protocol.SiteCN, UID: "u_bal_2", Name: "B2", AccessToken: "at_active_2", ExpiresAt: time.Now().Add(time.Hour), Enabled: true})
+	aExh, _ := pool.SaveNewCredential(&Credential{SiteID: protocol.SiteCN, UID: "u_bal_exh", Name: "Exh", AccessToken: "at_exhausted", ExpiresAt: time.Now().Add(time.Hour), Enabled: true})
+	pool.ReportFailure(aExh.ID, &protocol.UpstreamError{Kind: protocol.ErrorKindQuota, Message: "exhausted"})
+
+	nAuto := pool.RefreshAllBalances(context.Background(), "auto")
+	if nAuto != 2 || jitterCalls.Load() != 1 {
+		t.Fatalf("auto balance refresh expected 2 active accounts + 1 jitter gap, got n=%d jitter=%d", nAuto, jitterCalls.Load())
+	}
+	if _, hit := hitTokens.Load("Bearer at_exhausted"); hit {
+		t.Fatalf("auto balance refresh must skip exhausted account")
+	}
+	if _, hit1 := hitTokens.Load("Bearer at_active_1"); !hit1 {
+		t.Fatalf("expected active account %s refreshed", a1.ID)
+	}
+	if _, hit2 := hitTokens.Load("Bearer at_active_2"); !hit2 {
+		t.Fatalf("expected active account %s refreshed", a2.ID)
+	}
+
+	// 验证 pool 模式下 ClientsForRequest 只解析一次代理，controlClient 与 streamClient 严格同 IP
+	pool2 := newTestPool(t)
+	_, _ = pool2.proxies.AddNode("P1", "http://127.0.0.1:21001")
+	_, _ = pool2.proxies.AddNode("P2", "http://127.0.0.1:21002")
+	_ = pool2.proxies.UpdateSettings(proxypool.PoolSettings{CNMode: proxypool.StrategyPool, IntlMode: proxypool.StrategyPool})
+
+	for i := 0; i < 6; i++ {
+		ctl, strm := pool2.ClientsForRequest("acc-any", protocol.SiteCN, 15*time.Second)
+		ctlTr := ctl.Transport.(*http.Transport)
+		strmTr := strm.Transport.(*http.Transport)
+		req, _ := http.NewRequest(http.MethodGet, "https://gateway.qwenwork.cn", nil)
+		u1, _ := ctlTr.Proxy(req)
+		u2, _ := strmTr.Proxy(req)
+		if u1 == nil || u2 == nil || u1.String() != u2.String() {
+			t.Fatalf("iter %d: control and stream clients must share identical proxy URL, got ctl=%v stream=%v", i, u1, u2)
+		}
+	}
+}
+
+func TestRefreshAllBalances50AccountsConcurrentWritersNoDeadlock(t *testing.T) {
+	pool := newTestPool(t)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/adapter/user/account-context":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"user":  map[string]any{"id": "u_stress", "name": "Stress"},
+				"quota": map[string]any{"total": 1000, "used": 100, "remaining": 900},
+			})
+		case "/api/v1/adapter/user/wallets":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"daily_credits": map[string]any{"total_balance": 900},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	pool.SetTestOverrides(map[protocol.SiteID]string{protocol.SiteCN: ts.URL}, func(string, protocol.SiteID, time.Duration) *http.Client {
+		return ts.Client()
+	})
+	pool.SetBalanceJitterForTest(func() time.Duration { return 0 })
+
+	const totalAccs = 50
+	accIDs := make([]string, 0, totalAccs)
+	for i := 0; i < totalAccs; i++ {
+		acc, err := pool.SaveNewCredential(&Credential{
+			SiteID:      protocol.SiteCN,
+			UID:         fmt.Sprintf("u_stress_%02d", i),
+			Name:        fmt.Sprintf("Stress-%02d", i),
+			AccessToken: fmt.Sprintf("at_stress_%02d", i),
+			ExpiresAt:   time.Now().Add(time.Hour),
+			Enabled:     true,
+		})
+		if err != nil {
+			t.Fatalf("SaveNewCredential %d: %v", i, err)
+		}
+		accIDs = append(accIDs, acc.ID)
+	}
+
+	stopHammer := make(chan struct{})
+	var hammerWG sync.WaitGroup
+	// 持续并发写锁 + 读锁，复现 48+ 账号下 EnsureFreshToken 递归 RLock 遇写者饥饿死锁场景
+	hammerWG.Add(3)
+	go func() {
+		defer hammerWG.Done()
+		for {
+			select {
+			case <-stopHammer:
+				return
+			default:
+				_ = pool.SyncFromDisk()
+			}
+		}
+	}()
+	go func() {
+		defer hammerWG.Done()
+		i := 0
+		for {
+			select {
+			case <-stopHammer:
+				return
+			default:
+				pool.ReportSuccess(accIDs[i%len(accIDs)])
+				i++
+			}
+		}
+	}()
+	go func() {
+		defer hammerWG.Done()
+		for {
+			select {
+			case <-stopHammer:
+				return
+			default:
+				_ = pool.Models()
+				_ = pool.Stats()
+			}
+		}
+	}()
+
+	done := make(chan [2]int, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		nManual := pool.RefreshAllBalances(ctx, "manual")
+		nAuto := pool.RefreshAllBalances(ctx, "auto")
+		done <- [2]int{nManual, nAuto}
+	}()
+
+	select {
+	case res := <-done:
+		close(stopHammer)
+		hammerWG.Wait()
+		if res[0] != totalAccs || res[1] != totalAccs {
+			t.Fatalf("expected all %d accounts refreshed (manual & auto), got manual=%d auto=%d", totalAccs, res[0], res[1])
+		}
+	case <-time.After(15 * time.Second):
+		close(stopHammer)
+		t.Fatalf("DEADLOCK detected during 50-account RefreshAllBalances under concurrent writers!")
 	}
 }

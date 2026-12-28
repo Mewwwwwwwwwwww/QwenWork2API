@@ -9,8 +9,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -641,4 +644,238 @@ func (m *Manager) findNodeIndexLocked(id string) int {
 		}
 	}
 	return -1
+}
+
+// localLoopbackPort 返回代理地址指向本机回环（127.0.0.1 / localhost / ::1）时的端口号，非回环地址返回 0。
+func localLoopbackPort(rawURL string) int {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return 0
+	}
+	host := strings.ToLower(u.Hostname())
+	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+		return 0
+	}
+	port, err := strconv.Atoi(u.Port())
+	if err != nil || port < 1 || port > 65535 {
+		return 0
+	}
+	return port
+}
+
+// RemoveNodesByLocalPorts 联动清理指向本机回环端口的代理池节点（用于 mihomo 机场节点被删除后，
+// 其回环端口已失效的场景）。指向被删节点的固定出口绑定会一并解绑：账号绑定回落为继承区域默认出口，
+// 区域 fixed 绑定回落为直连，避免留下悬空引用。
+func (m *Manager) RemoveNodesByLocalPorts(ports []int) (removed, unbound int, err error) {
+	if len(ports) == 0 {
+		return 0, 0, nil
+	}
+	want := make(map[int]struct{}, len(ports))
+	for _, p := range ports {
+		if p >= 1 && p <= 65535 {
+			want[p] = struct{}{}
+		}
+	}
+	if len(want) == 0 {
+		return 0, 0, nil
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	dropIDs := make(map[string]struct{})
+	kept := make([]ProxyNode, 0, len(m.data.Nodes))
+	for _, n := range m.data.Nodes {
+		if port := localLoopbackPort(n.URL); port > 0 {
+			if _, hit := want[port]; hit {
+				dropIDs[n.ID] = struct{}{}
+				continue
+			}
+		}
+		kept = append(kept, n)
+	}
+	if len(dropIDs) == 0 {
+		return 0, 0, nil
+	}
+
+	m.data.Nodes = kept
+	if _, gone := dropIDs[m.data.Settings.DefaultProxyID]; gone {
+		m.data.Settings.DefaultProxyID = ""
+		if m.data.Settings.DefaultMode == StrategyFixed {
+			m.data.Settings.DefaultMode = StrategyDirect
+		}
+	}
+	if _, gone := dropIDs[m.data.Settings.CNProxyID]; gone {
+		m.data.Settings.CNProxyID = ""
+		if m.data.Settings.CNMode == StrategyFixed {
+			m.data.Settings.CNMode = StrategyDirect
+			unbound++
+		}
+	}
+	if _, gone := dropIDs[m.data.Settings.IntlProxyID]; gone {
+		m.data.Settings.IntlProxyID = ""
+		if m.data.Settings.IntlMode == StrategyFixed {
+			m.data.Settings.IntlMode = StrategyDirect
+			unbound++
+		}
+	}
+	for accID, b := range m.data.Bindings {
+		if b.Mode == BindFixed {
+			if _, gone := dropIDs[b.ProxyID]; gone {
+				delete(m.data.Bindings, accID)
+				unbound++
+			}
+		}
+	}
+	m.resetClientsLocked()
+	err = m.saveLocked()
+	return len(dropIDs), unbound, err
+}
+
+// SetNodeHealthForTest 仅供单元测试设置代理节点的健康状态与延迟。
+func (m *Manager) SetNodeHealthForTest(id string, healthy bool, latencyMs int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if idx := m.findNodeIndexLocked(id); idx >= 0 {
+		m.data.Nodes[idx].Healthy = healthy
+		m.data.Nodes[idx].LatencyMs = latencyMs
+	}
+}
+
+// AutoBindAccounts 为未绑定（inherit）或指向已失效/停用/不健康节点的账号自动分配独立代理节点（真正一号一 IP）：
+// 优先从健康且尚未被其他账号占用的节点中按延迟升序一一分配 BindFixed；
+// 当可用健康节点数少于账号数时，按最少占用数均衡分配并在结果中提示。
+func (m *Manager) AutoBindAccounts(accountIDs []string) (AutoBindResult, error) {
+	seenAcc := make(map[string]struct{}, len(accountIDs))
+	cleanedIDs := make([]string, 0, len(accountIDs))
+	for _, raw := range accountIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, dup := seenAcc[id]; dup {
+			continue
+		}
+		seenAcc[id] = struct{}{}
+		cleanedIDs = append(cleanedIDs, id)
+	}
+
+	res := AutoBindResult{
+		TotalAccounts: len(cleanedIDs),
+		Assignments:   make(map[string]string),
+	}
+	if len(cleanedIDs) == 0 {
+		res.Message = "当前账号池中暂无可分配的账号"
+		return res, nil
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	nodeByID := make(map[string]ProxyNode, len(m.data.Nodes))
+	candidates := make([]ProxyNode, 0, len(m.data.Nodes))
+	for _, n := range m.data.Nodes {
+		nodeByID[n.ID] = n
+		if n.Enabled && n.Healthy {
+			candidates = append(candidates, n)
+		}
+	}
+	res.AvailableNodes = len(candidates)
+	if len(candidates) == 0 {
+		return res, errors.New("代理池中暂无可用的健康节点，请先导入节点、将订阅节点加入代理池或执行测速")
+	}
+
+	// 按延迟升序排序：已测通（LatencyMs > 0）优先且延迟更低在前，未测速（0）次之，按名称稳定兜底
+	sort.Slice(candidates, func(i, j int) bool {
+		li, lj := candidates[i].LatencyMs, candidates[j].LatencyMs
+		iMeasured, jMeasured := li > 0, lj > 0
+		if iMeasured && jMeasured {
+			if li != lj {
+				return li < lj
+			}
+		} else if iMeasured != jMeasured {
+			return iMeasured
+		}
+		if candidates[i].Name != candidates[j].Name {
+			return candidates[i].Name < candidates[j].Name
+		}
+		return candidates[i].ID < candidates[j].ID
+	})
+
+	isValidHealthyNode := func(proxyID string) bool {
+		n, ok := nodeByID[proxyID]
+		return ok && n.Enabled && n.Healthy
+	}
+
+	needBind := make([]string, 0, len(cleanedIDs))
+	rebindSet := make(map[string]struct{})
+	for _, accID := range cleanedIDs {
+		b := m.data.Bindings[accID]
+		switch b.Mode {
+		case "", BindInherit:
+			needBind = append(needBind, accID)
+			rebindSet[accID] = struct{}{}
+		case BindFixed:
+			if !isValidHealthyNode(b.ProxyID) {
+				needBind = append(needBind, accID)
+				rebindSet[accID] = struct{}{}
+			} else {
+				res.SkippedAlready++
+			}
+		default:
+			// BindDirect / BindPool 为用户显式指定的非固定策略，保持不变
+			res.SkippedAlready++
+		}
+	}
+
+	if len(needBind) == 0 {
+		res.Message = fmt.Sprintf("全部 %d 个账号均已配置有效出口，无需重新分配", len(cleanedIDs))
+		return res, nil
+	}
+
+	// 统计当前已被其他有效绑定占用的节点计数
+	usageCount := make(map[string]int, len(candidates))
+	for accID, b := range m.data.Bindings {
+		if _, willRebind := rebindSet[accID]; willRebind {
+			continue
+		}
+		if b.Mode == BindFixed && isValidHealthyNode(b.ProxyID) {
+			usageCount[b.ProxyID]++
+		}
+	}
+
+	for _, accID := range needBind {
+		bestIdx := 0
+		bestUsage := usageCount[candidates[0].ID]
+		for i := 1; i < len(candidates); i++ {
+			u := usageCount[candidates[i].ID]
+			if u < bestUsage {
+				bestUsage = u
+				bestIdx = i
+			}
+		}
+		chosen := candidates[bestIdx]
+		if bestUsage > 0 {
+			res.SharedFallback++
+		}
+		m.data.Bindings[accID] = AccountBinding{
+			Mode:    BindFixed,
+			ProxyID: chosen.ID,
+		}
+		usageCount[chosen.ID]++
+		res.Assignments[accID] = chosen.ID
+		res.AssignedCount++
+	}
+
+	if err := m.saveLocked(); err != nil {
+		return res, err
+	}
+
+	if res.SharedFallback == 0 {
+		res.Message = fmt.Sprintf("已为 %d 个账号分配独立出口节点（严格一号一 IP）", res.AssignedCount)
+	} else {
+		res.Message = fmt.Sprintf("已为 %d 个账号分配出口节点（当前健康节点 %d 个，其中 %d 个账号按最少占用均衡共享，建议补充更多节点以实现完全一号一 IP）",
+			res.AssignedCount, res.AvailableNodes, res.SharedFallback)
+	}
+	return res, nil
 }

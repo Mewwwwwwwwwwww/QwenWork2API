@@ -57,6 +57,13 @@ type Entry struct {
 	Message string `json:"message"`
 }
 
+// Stats 汇总日志累计统计（主要用于测试与运行监控）。
+type Stats struct {
+	TotalCount int64 `json:"total_count"`
+	WarnCount  int64 `json:"warn_count"`
+	ErrorCount int64 `json:"error_count"`
+}
+
 // Logger 提供线程安全的控制台输出与内存环形缓冲区。
 type Logger struct {
 	mu      sync.RWMutex
@@ -67,6 +74,8 @@ type Logger struct {
 	next    int
 	count   int
 	seq     int64
+	warnCnt int64
+	errCnt  int64
 }
 
 // New 创建一个带内存环形缓冲区的 Logger。
@@ -117,6 +126,11 @@ func (l *Logger) logf(lvl Level, module, format string, args ...any) {
 	}
 	now := time.Now().Format("2006-01-02 15:04:05")
 	l.seq++
+	if lvl == LevelWarn {
+		l.warnCnt++
+	} else if lvl == LevelError {
+		l.errCnt++
+	}
 	entry := Entry{
 		Seq:     l.seq,
 		Time:    now,
@@ -175,6 +189,17 @@ func (l *Logger) Recent(limit int, minLevel, module string) []Entry {
 		all = all[len(all)-limit:]
 	}
 	return all
+}
+
+// Stats 返回累计日志统计。
+func (l *Logger) Stats() Stats {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return Stats{
+		TotalCount: l.seq,
+		WarnCount:  l.warnCnt,
+		ErrorCount: l.errCnt,
+	}
 }
 
 // Clear 清空内存日志缓冲。

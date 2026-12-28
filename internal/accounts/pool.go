@@ -2,6 +2,8 @@ package accounts
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net/http"
@@ -138,8 +140,9 @@ type Pool struct {
 	balanceSeq       int64
 
 	// 测试钩子
-	gatewayOverride map[protocol.SiteID]string
-	clientOverride  func(accountID string, siteID protocol.SiteID, timeout time.Duration) *http.Client
+	gatewayOverride   map[protocol.SiteID]string
+	clientOverride    func(accountID string, siteID protocol.SiteID, timeout time.Duration) *http.Client
+	balanceJitterFunc func() time.Duration
 }
 
 // NewPool 创建并初始化双区账号池。
@@ -219,6 +222,46 @@ func (p *Pool) ControlClientFor(accountID string, siteID protocol.SiteID, timeou
 		return cli
 	}
 	return &http.Client{Timeout: timeout}
+}
+
+// SetBalanceJitterForTest 仅供单元测试覆盖后台积分巡检账号间随机抖动时长。
+func (p *Pool) SetBalanceJitterForTest(fn func() time.Duration) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.balanceJitterFunc = fn
+}
+
+func (p *Pool) nextBalanceJitter() time.Duration {
+	p.mu.RLock()
+	fn := p.balanceJitterFunc
+	p.mu.RUnlock()
+	if fn != nil {
+		return fn()
+	}
+	// 默认 1~5 秒随机错峰抖动，降低固定周期并发齐射特征
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return 2 * time.Second
+	}
+	extraMs := binary.BigEndian.Uint32(b[:]) % 4001
+	return time.Second + time.Duration(extraMs)*time.Millisecond
+}
+
+// ClientsForRequest 为单次上游请求只解析一次代理出口，使控制面（签发/续签 T2）与流式面（MaaS 推理）严格复用同一 ProxyURL，
+// 杜绝 pool 模式下同一笔请求 T1 和 T2 拆到两个不同出口 IP。
+func (p *Pool) ClientsForRequest(accountID string, siteID protocol.SiteID, controlTimeout time.Duration) (controlClient, streamClient *http.Client) {
+	p.mu.RLock()
+	fn := p.clientOverride
+	p.mu.RUnlock()
+	if fn != nil {
+		return fn(accountID, siteID, controlTimeout), fn(accountID, siteID, 0)
+	}
+	if p.proxies != nil {
+		res := p.proxies.ResolveForAccountSite(accountID, siteID)
+		return p.proxies.HTTPClientForProxyURL(res.ProxyURL, controlTimeout),
+			p.proxies.HTTPClientForProxyURL(res.ProxyURL, 0)
+	}
+	return p.ControlClientFor(accountID, siteID, controlTimeout), p.StreamClientFor(accountID, siteID)
 }
 
 // StreamClientFor 返回指定账号流式长连接 HTTP 客户端。
@@ -674,9 +717,13 @@ func (p *Pool) EnsureFreshToken(ctx context.Context, accountID string, force boo
 	siteID := acc.SiteID
 	target := acc.Cred.EffectiveTarget()
 	teamID := acc.Cred.TeamID
-	gw := p.GatewayOriginFor(siteID, acc.Cred.GatewayOrigin, acc.Cred.AccessToken)
+	explicitOrigin := acc.Cred.GatewayOrigin
+	curAccess := acc.Cred.AccessToken
 	snap := snapshotAccount(acc)
 	p.mu.RUnlock()
+
+	// 严禁在持有 p.mu.RLock() 期间调用 GatewayOriginFor（其内部会再次 RLock 引发 Go sync.RWMutex 写者饥饿死锁）
+	gw := p.GatewayOriginFor(siteID, explicitOrigin, curAccess)
 
 	if curStatus == StatusExpired && !force {
 		return &snap, false, &protocol.UpstreamError{
@@ -710,8 +757,14 @@ func (p *Pool) EnsureFreshToken(ctx context.Context, accountID string, force boo
 	}
 	p.mu.Unlock()
 
+	reqCtx := ctx
+	var cancelReq context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		reqCtx, cancelReq = context.WithTimeout(ctx, 20*time.Second)
+		defer cancelReq()
+	}
 	client := p.ControlClientFor(accountID, siteID, 20*time.Second)
-	res, err := protocol.RefreshDeviceToken(ctx, client, protocol.RefreshRequestParams{
+	res, err := protocol.RefreshDeviceToken(reqCtx, client, protocol.RefreshRequestParams{
 		SiteID:        siteID,
 		GatewayOrigin: gw,
 		RefreshToken:  curRefresh,
@@ -777,20 +830,27 @@ func (p *Pool) EnsureFreshToken(ctx context.Context, accountID string, force boo
 
 // RefreshAccountContext 并行拉取账号上下文与三桶钱包余额，并自动归因记录积分变动流水。
 func (p *Pool) RefreshAccountContext(ctx context.Context, accountID, trigger string) (*protocol.AccountOverview, error) {
+	reqCtx := ctx
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		reqCtx, cancel = context.WithTimeout(ctx, 25*time.Second)
+		defer cancel()
+	}
+
 	lead := time.Duration(p.retryConfig().RefreshLeadSec) * time.Second
-	acc, _, err := p.EnsureFreshToken(ctx, accountID, false, lead)
+	acc, _, err := p.EnsureFreshToken(reqCtx, accountID, false, lead)
 	if err != nil {
 		return nil, err
 	}
 	gw := p.GatewayOriginFor(acc.SiteID, acc.Cred.GatewayOrigin, acc.Cred.AccessToken)
 	client := p.ControlClientFor(accountID, acc.SiteID, 20*time.Second)
-	ov, err := protocol.FetchAccountOverview(ctx, client, acc.SiteID, gw, acc.Cred.AccessToken)
+	ov, err := protocol.FetchAccountOverview(reqCtx, client, acc.SiteID, gw, acc.Cred.AccessToken)
 	if err != nil {
 		var uerr *protocol.UpstreamError
 		if errors.As(err, &uerr) && uerr.Kind == protocol.ErrorKindAuth {
-			if acc2, _, errRef := p.EnsureFreshToken(ctx, accountID, true, lead); errRef == nil {
+			if acc2, _, errRef := p.EnsureFreshToken(reqCtx, accountID, true, lead); errRef == nil {
 				gw2 := p.GatewayOriginFor(acc2.SiteID, acc2.Cred.GatewayOrigin, acc2.Cred.AccessToken)
-				ov, err = protocol.FetchAccountOverview(ctx, client, acc2.SiteID, gw2, acc2.Cred.AccessToken)
+				ov, err = protocol.FetchAccountOverview(reqCtx, client, acc2.SiteID, gw2, acc2.Cred.AccessToken)
 			}
 		}
 	}
@@ -875,28 +935,94 @@ func (p *Pool) applyAccountOverview(accountID string, ov *protocol.AccountOvervi
 	}
 }
 
-// RefreshAllBalances 受限并发（并发度 2）刷新双区全部活跃账号的套餐与三桶积分。
+// RefreshAllBalances 刷新双区活跃账号的套餐与三桶积分（全程在锁外执行网络请求，仅写回时短暂加锁）：
+// - 后台巡检（trigger != "manual"）自动跳过已耗尽账号（StatusExhausted），并在账号间插入 1~5 秒随机抖动错峰拉取；
+// - 手动全量刷新（trigger == "manual"）使用固定 2-worker 有界消费池（不随账号数无界起 goroutine），每账号独立 25s 超时。
 func (p *Pool) RefreshAllBalances(ctx context.Context, trigger string) int {
-	ids := p.enabledActiveIDs("")
+	isManual := strings.EqualFold(strings.TrimSpace(trigger), "manual")
+	ids := p.balanceRefreshIDs("", !isManual)
 	if len(ids) == 0 {
 		return 0
 	}
-	sem := make(chan struct{}, 2)
+	if !isManual {
+		okCount := 0
+		for i, id := range ids {
+			if ctx.Err() != nil {
+				break
+			}
+			if i > 0 {
+				jitter := p.nextBalanceJitter()
+				if jitter > 0 {
+					timer := time.NewTimer(jitter)
+					select {
+					case <-ctx.Done():
+						timer.Stop()
+						return okCount
+					case <-timer.C:
+					}
+				}
+			}
+			accCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+			_, err := p.RefreshAccountContext(accCtx, id, trigger)
+			cancel()
+			if err == nil {
+				okCount++
+			}
+		}
+		return okCount
+	}
+
+	workerCnt := 2
+	if len(ids) < workerCnt {
+		workerCnt = len(ids)
+	}
+	jobs := make(chan string, len(ids))
+	for _, id := range ids {
+		jobs <- id
+	}
+	close(jobs)
+
 	var wg sync.WaitGroup
 	var okCount int64
-	for _, id := range ids {
+	for w := 0; w < workerCnt; w++ {
 		wg.Add(1)
-		go func(accID string) {
+		go func() {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			if _, err := p.RefreshAccountContext(ctx, accID, trigger); err == nil {
-				atomic.AddInt64(&okCount, 1)
+			for accID := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				accCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+				_, err := p.RefreshAccountContext(accCtx, accID, trigger)
+				cancel()
+				if err == nil {
+					atomic.AddInt64(&okCount, 1)
+				}
 			}
-		}(id)
+		}()
 	}
 	wg.Wait()
 	return int(okCount)
+}
+
+func (p *Pool) balanceRefreshIDs(siteFilter protocol.SiteID, skipExhausted bool) []string {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	var ids []string
+	for _, id := range p.order {
+		acc := p.items[id]
+		if siteFilter != "" && acc.SiteID != siteFilter {
+			continue
+		}
+		if !acc.Enabled || acc.Status == StatusExpired {
+			continue
+		}
+		if skipExhausted && acc.Status == StatusExhausted {
+			continue
+		}
+		ids = append(ids, id)
+	}
+	return ids
 }
 
 // SyncModels 按区域分别同步 CN 与 Global 的 chat-modes-v2 模型目录；无活跃账号的区域清空目录不暴露假模型。
@@ -1063,8 +1189,34 @@ func (p *Pool) SelectAccount(siteID protocol.SiteID, stickyKey string, excluded 
 		return nil, fmt.Errorf("[%s] 区域当前无可用健康账号", strings.ToUpper(string(site)))
 	}
 
-	idx := int(atomic.AddUint64(&p.rr, 1)-1) % len(healthy)
-	picked := healthy[idx]
+	var picked *Account
+	selection := "rr"
+	var priority []string
+	if p.cfgMgr != nil {
+		routing := p.cfgMgr.Get().Routing
+		selection = routing.AccountSelection
+		priority = routing.AccountPriority
+	}
+	if selection == "ordered" {
+		if len(priority) > 0 {
+			healthyByID := make(map[string]*Account, len(healthy))
+			for _, a := range healthy {
+				healthyByID[a.ID] = a
+			}
+			for _, prioID := range priority {
+				if a, ok := healthyByID[prioID]; ok {
+					picked = a
+					break
+				}
+			}
+		}
+		if picked == nil {
+			picked = healthy[0]
+		}
+	} else {
+		idx := int(atomic.AddUint64(&p.rr, 1)-1) % len(healthy)
+		picked = healthy[idx]
+	}
 	if fullSticky != "" {
 		p.bindSticky(fullSticky, picked.ID, now)
 	}

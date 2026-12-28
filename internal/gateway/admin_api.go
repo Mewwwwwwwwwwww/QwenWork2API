@@ -220,6 +220,17 @@ func (s *Server) completeAuthResultLogin(ctx context.Context, job *deviceLoginJo
 		return
 	}
 
+	// PKCE 登录指定了非直连代理时，落盘后立即固定绑定该账号的出口代理，再触发后台刷新，杜绝登录 1 秒内 IP 漂移
+	if s.proxies != nil && job != nil && job.Session != nil && strings.TrimSpace(job.Session.ProxyID) != "" {
+		if errBind := s.proxies.SetAccountBinding(acc.ID, proxypool.BindFixed, job.Session.ProxyID); errBind != nil {
+			if s.logger != nil {
+				s.logger.Warn("Auth", "[%s] 账号「%s」自动固定绑定登录代理失败: %v", strings.ToUpper(string(acc.SiteID)), acc.Label, errBind)
+			}
+		} else if s.logger != nil {
+			s.logger.Info("Auth", "[%s] 账号「%s」已自动固定绑定登录出口代理（%s）", strings.ToUpper(string(acc.SiteID)), acc.Label, job.Session.ProxyName)
+		}
+	}
+
 	go func(accountID string, site protocol.SiteID) {
 		bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
@@ -361,6 +372,9 @@ func (s *Server) handleAdminPATLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "保存 PAT 账号失败: " + err.Error()})
 		return
 	}
+	if s.proxies != nil && strings.TrimSpace(proxyRes.ProxyID) != "" {
+		_ = s.proxies.SetAccountBinding(acc.ID, proxypool.BindFixed, proxyRes.ProxyID)
+	}
 	go func(accountID string, site protocol.SiteID) {
 		bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
@@ -403,6 +417,9 @@ func (s *Server) handleAdminDirectTokenImport(w http.ResponseWriter, r *http.Req
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": protocol.RedactError(err.Error())})
 		return
+	}
+	if s.proxies != nil && strings.TrimSpace(proxyRes.ProxyID) != "" {
+		_ = s.proxies.SetAccountBinding(acc.ID, proxypool.BindFixed, proxyRes.ProxyID)
 	}
 	go func(site protocol.SiteID) {
 		bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -690,13 +707,15 @@ func (s *Server) handleAdminListModels(w http.ResponseWriter, _ *http.Request) {
 	cfg := s.cfgMgr.Get()
 	stats := s.pool.Stats()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"models":          s.pool.Models(),
-		"synced_at":       stats.ModelsSyncedAt,
-		"prefix_mode":     cfg.Routing.PrefixMode,
-		"disabled_models": cfg.Routing.DisabledModels,
-		"aliases":         cfg.Routing.Aliases,
-		"model_efforts":   cfg.Routing.ModelEfforts,
-		"model_vision":    cfg.Routing.ModelVision,
+		"models":            s.pool.Models(),
+		"synced_at":         stats.ModelsSyncedAt,
+		"prefix_mode":       cfg.Routing.PrefixMode,
+		"account_selection": cfg.Routing.AccountSelection,
+		"account_priority":  cfg.Routing.AccountPriority,
+		"disabled_models":   cfg.Routing.DisabledModels,
+		"aliases":           cfg.Routing.Aliases,
+		"model_efforts":     cfg.Routing.ModelEfforts,
+		"model_vision":      cfg.Routing.ModelVision,
 	})
 }
 
@@ -780,6 +799,12 @@ func (s *Server) handleAdminUpdateRouting(w http.ResponseWriter, r *http.Request
 	if _, err := s.cfgMgr.Update(func(c *config.Config) error {
 		if body.PrefixMode != "" {
 			c.Routing.PrefixMode = body.PrefixMode
+		}
+		if body.AccountSelection != "" {
+			c.Routing.AccountSelection = body.AccountSelection
+		}
+		if body.AccountPriority != nil {
+			c.Routing.AccountPriority = body.AccountPriority
 		}
 		if body.DisabledModels != nil {
 			c.Routing.DisabledModels = cleanedDisabled
@@ -983,7 +1008,7 @@ func (s *Server) handleAdminGetUpdate(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	st := s.updater.Check(r.Context(), false)
+	st := s.updater.StatusOrRefresh(r.Context())
 	writeJSON(w, http.StatusOK, st)
 }
 
@@ -998,5 +1023,8 @@ func (s *Server) handleAdminCheckUpdate(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	st := s.updater.Check(r.Context(), true)
+	if st.HasUpdate && s.logger != nil {
+		s.logger.Info("Update", "手动检查更新：发现新版本 %s（当前 %s）", st.LatestVersion, st.CurrentVersion)
+	}
 	writeJSON(w, http.StatusOK, st)
 }

@@ -344,3 +344,47 @@ func TestResponsesMultiTurnReasoningMergedFunctionCallsAndFlatToolChoice(t *test
 		t.Fatalf("flat tool_choice not converted properly: %+v", parsed.ToolChoice)
 	}
 }
+
+func TestPrepareNativeStripsClientTrackingFields(t *testing.T) {
+	model := protocol.ModelInfo{Key: "claude-sonnet-4.5", Format: protocol.ProtocolAnthropic, Thinks: true}
+	raw := []byte(`{
+		"model": "claude-sonnet-4.5",
+		"user": "client_user_123",
+		"prompt_cache_key": "cache_key_abc",
+		"session_id": "sess_leak_1",
+		"conversation_id": "conv_leak_2",
+		"previous_response_id": "resp_leak_3",
+		"metadata": {"user_id": "u_track", "session_id": "s_track"},
+		"messages": [{"role": "user", "content": "hi"}]
+	}`)
+	out, err := PrepareNativeUpstreamRequest(raw, model, protocol.ProtocolAnthropic, "high")
+	if err != nil {
+		t.Fatalf("PrepareNativeUpstreamRequest: %v", err)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(out, &parsed); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	for _, forbidden := range []string{"user", "prompt_cache_key", "session_id", "conversation_id", "previous_response_id", "metadata"} {
+		if _, exists := parsed[forbidden]; exists {
+			t.Fatalf("tracking field %q must be stripped from native request: %s", forbidden, string(out))
+		}
+	}
+
+	// metadata 含其他合法字段时仅剥离 user_id / session_id
+	raw2 := []byte(`{
+		"model": "claude-sonnet-4.5",
+		"metadata": {"user_id": "u_track", "custom_tag": "keep_me"},
+		"messages": [{"role": "user", "content": "hi"}]
+	}`)
+	out2, err := PrepareNativeUpstreamRequest(raw2, model, protocol.ProtocolAnthropic, "")
+	if err != nil {
+		t.Fatalf("PrepareNativeUpstreamRequest(2): %v", err)
+	}
+	var parsed2 map[string]any
+	_ = json.Unmarshal(out2, &parsed2)
+	meta2, _ := parsed2["metadata"].(map[string]any)
+	if meta2 == nil || meta2["custom_tag"] != "keep_me" || meta2["user_id"] != nil {
+		t.Fatalf("metadata partial strip failed: %s", string(out2))
+	}
+}
